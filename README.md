@@ -1,51 +1,57 @@
 # Haes
 
-Rust ile yazılmış, Windows / macOS / Linux üzerinde çalışan canlı beatmaker uygulaması.
-Parti ve etkinliklerde kullanılan beatmaker cihazlarının dijital hali: şarkıları yükle,
-zaman çizgisinde düzenle, pad ve sequencer ile üstüne çal. Kayıt alma yoktur, her şey canlıdır.
+Rust ile yazılmış, Windows / macOS / Linux üzerinde çalışan canlı DJ + beat stüdyosu.
+Parti ve etkinliklerde kullanılan DJ/beatmaker cihazlarının dijital hali. Kayıt yoktur, her şey canlıdır.
 
-## Özellikler
-- Playlist: şarkı ekle ya da sürükle-bırak (MP3, WAV, FLAC, OGG, M4A, AAC); M3U/M3U8 playlist içe aktarma, şarkılar sırayla dizilir
-- Dalga formlu klipler, sürükleyerek konumlandırma (çeyrek beat'e oturur)
-- Canlı oynatma, playhead takibi, cetvelden atlama, döngü, BPM, master ses ve seviye göstergesi
-- Şarkı başına ses, mute/solo, hız ve BPM sync
-- 8 pad sampler (Q W E R A S D F) + 16 adımlı sequencer
+## DJ modu
+- 2 deck (A/B), dalga formu, tıkla-sar, BPM tespiti ve beat grid
+- Tempo kaydırıcı (±%16), SYNC, CUE, 4 hot cue (sağ tık = sil)
+- Beat loop: 1 / 2 / 4 / 8 / 16 vuruş
+- Deck başına 3 bant EQ (LOW/MID/HIGH), LP/HP filtre ve ses fader'ı
+- Crossfader (eşit güç), master, seviye göstergesi, Echo efekti
+- Hazır demo parçalar (House 124, Trap 140, Boom Bap 92) ile hemen dene
+
+## Stüdyo modu
+- 8 pad sampler (Q W E R A S D F), her pad için dahili ses seçimi veya kendi dosyan
+- 16 adımlı sequencer, hazır ritimler: House, Trap, Boom Bap
+- Zaman çizgisinde şarkı klipleri, playlist (M3U/M3U8) içe aktarma, döngü, takip modu
+
+## Kütüphane
+Dahili davul sesleri (Kick, Snare, Clap, Hat, Open Hat, 808, Perc, Stab), demo parçalar
+ve kendi klasörünü taratıp parçaları tek tıkla Deck A/B veya Stüdyo'ya yükleme.
+Desteklenen formatlar: MP3, WAV, FLAC, OGG, M4A, AAC. Pencereye sürükle-bırak da çalışır.
 
 ## Kısayollar
 | Tuş | İşlev |
 |-----|-------|
-| Space | Oynat / duraklat |
+| 1 / 2 | Deck A / B çal-durdur (DJ) |
+| ← / → | Crossfader (DJ) |
+| Space | Oynat / duraklat (Stüdyo) |
 | Q W E R A S D F | Pad tetikle |
+
+## Kurulum (release dosyaları)
+- **Windows:** `haes-windows-x64.zip` içindeki `haes.exe`. Terminal açılmaz.
+- **macOS:** `haes-macos-arm64.dmg` (Apple Silicon) veya `haes-macos-x64.dmg` (Intel). Aç, Haes'i Applications'a sürükle.
+  Uygulama imzasız olduğu için ilk açılışta "hasarlı" uyarısı çıkarsa Terminal'de bir kez şunu çalıştır:
+  `xattr -cr /Applications/Haes.app` ve ardından sağ tık > Aç.
+- **Linux:** `haes-linux-x64.tar.gz` içinde `./install.sh` çalıştır, uygulama menüsünde ikonuyla görünür.
 
 ## Derleme
 ```
 cargo run --release
+cargo test --release
 ```
-Linux için gerekli paketler:
-```
-sudo apt-get install libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
-```
-Release derlemesinde Windows'ta terminal penceresi açılmaz.
+Linux için: `sudo apt-get install libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`
 
 ## Release yayınlama
-Etiket gönderince GitHub Actions dört platform için derleyip GitHub Releases'e yükler:
 ```
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
-Çıktılar: `haes-windows-x64.zip`, `haes-macos-arm64.zip`, `haes-macos-x64.zip`, `haes-linux-x64.tar.gz`.
-
-## Uygulama ikonu
-- Windows: ikon `haes.exe` içine gömülüdür, terminal penceresi hiç açılmaz.
-- macOS: zip içinde ikonlu `Haes.app` gelir, Uygulamalar klasörüne sürükle.
-- Linux: arşivi aç, `./install.sh` çalıştır. Uygulama menüsünde ikonuyla görünür.
-- Kaynak ikonlar `assets/` klasöründedir.
-
-macOS'ta imzasız uygulama ilk açılışta uyarı verir: sağ tık > Aç.
 
 ## Yol haritası
-Kilitsiz ses motoru, pitch korumalı time-stretch, deck/crossfader, cue noktaları,
-MIDI kontrolcü, proje kaydetme.
+Kilitsiz ses motoru, pitch korumalı time-stretch (key lock), reverb/flanger, MIDI kontrolcü,
+proje kaydetme, beat-quantize sync.
 
 ## Lisans
 MIT

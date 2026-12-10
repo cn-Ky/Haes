@@ -1,5 +1,6 @@
 use cpal::traits::*;
 use std::{
+    f32::consts::{FRAC_PI_2, TAU},
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -9,21 +10,84 @@ use symphonia::core::{
     meta::MetadataOptions, probe::Hint,
 };
 
-/// Tamamen bellekte, stereo interleaved f32 ses verisi.
+const SR: u32 = 44100;
+
+// ───────────────────────── Sample / çözme / BPM ─────────────────────────
+
+/// Bellekte, stereo interleaved f32 ses verisi.
+#[derive(Clone)]
 pub struct Sample {
     pub name: String,
     pub data: Arc<Vec<f32>>,
     pub rate: u32,
     pub peaks: Vec<f32>,
+    pub bpm: f32,
+    pub grid: f64,
 }
 
 impl Sample {
+    pub fn from_data(name: &str, data: Vec<f32>, rate: u32) -> Self {
+        const N: usize = 2048;
+        let per = ((data.len() / 2) / N).max(1);
+        let peaks = data.chunks(per * 2).map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
+        Self { name: name.to_string(), data: Arc::new(data), rate, peaks, bpm: 0.0, grid: 0.0 }
+    }
     pub fn frames(&self) -> usize {
         self.data.len() / 2
     }
     pub fn secs(&self) -> f64 {
         self.frames() as f64 / self.rate as f64
     }
+}
+
+/// Basit onset-otokorelasyon BPM tespiti. (bpm, ilk vuruş saniyesi)
+pub fn detect_bpm(s: &Sample) -> (f32, f64) {
+    const HOP: usize = 256;
+    let sr = s.rate as f64;
+    let n = (s.frames() / HOP).min((90.0 * sr / HOP as f64) as usize);
+    if n < 400 {
+        return (0.0, 0.0);
+    }
+    let mut env = vec![0f32; n];
+    for i in 0..n {
+        let mut e = 0.0;
+        for j in 0..HOP {
+            let k = (i * HOP + j) * 2;
+            e += s.data[k].abs() + s.data[k + 1].abs();
+        }
+        env[i] = e / HOP as f32;
+    }
+    let mut flux = vec![0f32; n];
+    for i in 1..n {
+        flux[i] = (env[i] - env[i - 1]).max(0.0);
+    }
+    let at = |x: f64| -> f32 {
+        let i = x as usize;
+        if i + 1 >= n { 0.0 } else { let f = (x - i as f64) as f32; flux[i] * (1.0 - f) + flux[i + 1] * f }
+    };
+    // Vuruş periyodu skoru: 1x, 2x, 4x gecikme + 120 BPM çevresine hafif öncelik
+    let mut best = (0.0f32, 120.0f32);
+    let mut bpm = 70.0f32;
+    while bpm <= 180.0 {
+        let lag = 60.0 * sr / HOP as f64 / bpm as f64;
+        let mut sc = 0.0f32;
+        for i in 0..n {
+            let a = flux[i];
+            if a > 0.0 {
+                sc += a * (0.6 * at(i as f64 + lag) + 0.8 * at(i as f64 + 2.0 * lag) + 1.2 * at(i as f64 + 4.0 * lag) + at(i as f64 + 8.0 * lag));
+            }
+        }
+        let prior = (-0.5 * ((bpm / 110.0).ln() / 0.6).powi(2)).exp();
+        sc *= prior;
+        if sc > best.0 {
+            best = (sc, bpm);
+        }
+        bpm += 0.25;
+    }
+    let n10 = n.min((10.0 * sr / HOP as f64) as usize);
+    let mx = flux[..n10].iter().cloned().fold(0.0, f32::max);
+    let first = flux[..n10].iter().position(|&v| v > mx * 0.5).unwrap_or(0);
+    (best.1, first as f64 * HOP as f64 / sr)
 }
 
 pub fn decode(path: &Path) -> Result<Sample, String> {
@@ -42,7 +106,6 @@ pub fn decode(path: &Path) -> Result<Sample, String> {
     let mut dec = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| e.to_string())?;
-
     let mut out: Vec<f32> = Vec::new();
     while let Ok(pkt) = format.next_packet() {
         if pkt.track_id() != track.id {
@@ -61,20 +124,14 @@ pub fn decode(path: &Path) -> Result<Sample, String> {
     if out.is_empty() {
         return Err("dosya çözülemedi veya boş".into());
     }
-
-    const N: usize = 1024;
-    let frames = out.len() / 2;
-    let per = (frames / N).max(1);
-    let peaks = out
-        .chunks(per * 2)
-        .map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs())))
-        .collect();
-
-    let name = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    Ok(Sample { name, data: Arc::new(out), rate, peaks })
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut s = Sample::from_data(&name, out, rate);
+    if s.secs() > 8.0 {
+        let (b, g) = detect_bpm(&s);
+        s.bpm = b;
+        s.grid = g;
+    }
+    Ok(s)
 }
 
 /// M3U / M3U8 playlist dosyasındaki şarkı yollarını sırayla döndürür.
@@ -99,6 +156,201 @@ pub fn is_playlist(p: &Path) -> bool {
     )
 }
 
+pub fn is_audio(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("mp3") | Some("wav") | Some("flac") | Some("ogg") | Some("m4a") | Some("aac")
+    )
+}
+
+// ───────────────────────── Dahili ses kütüphanesi (sentez) ─────────────────────────
+
+pub struct Lib {
+    pub drums: Vec<Sample>,
+}
+
+struct Rng(u32);
+impl Rng {
+    fn n(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 as f32 / u32::MAX as f32) * 2.0 - 1.0
+    }
+}
+
+fn mk(name: &str, len: f32, mut f: impl FnMut(f32) -> f32) -> Sample {
+    let n = (len * SR as f32) as usize;
+    let fade = (0.006 * SR as f32) as usize;
+    let mut d = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let t = i as f32 / SR as f32;
+        let mut v = f(t);
+        if n - i < fade {
+            v *= (n - i) as f32 / fade as f32;
+        }
+        d.push(v);
+        d.push(v);
+    }
+    Sample::from_data(name, d, SR)
+}
+
+/// Sıra: Kick, Snare, Clap, Hat, Open Hat, 808, Perc, Stab (pad satırlarıyla aynı)
+pub fn build_lib() -> Lib {
+    let sr = SR as f32;
+    let kick = {
+        let mut ph = 0.0f32;
+        mk("Kick", 0.5, move |t| {
+            ph += TAU * (42.0 + 110.0 * (-t * 32.0).exp()) / sr;
+            (ph.sin() * (-t * 6.5).exp() * 1.5).tanh()
+        })
+    };
+    let snare = {
+        let (mut r, mut ph) = (Rng(7), 0.0f32);
+        mk("Snare", 0.3, move |t| {
+            ph += TAU * 185.0 / sr;
+            ph.sin() * (-t * 22.0).exp() * 0.5 + r.n() * (-t * 16.0).exp() * 0.7
+        })
+    };
+    let clap = {
+        let mut r = Rng(99);
+        mk("Clap", 0.35, move |t| {
+            let g = if t < 0.035 { if t % 0.011 < 0.006 { 1.0 } else { 0.35 } } else { 1.0 };
+            r.n() * g * (-t * 14.0).exp() * 0.8
+        })
+    };
+    let hat = {
+        let (mut r, mut prev) = (Rng(31), 0.0f32);
+        mk("Hat", 0.08, move |t| {
+            let n = r.n();
+            let o = (n - prev) * 0.75;
+            prev = n;
+            o * (-t * 60.0).exp()
+        })
+    };
+    let ohat = {
+        let (mut r, mut prev) = (Rng(57), 0.0f32);
+        mk("Open Hat", 0.4, move |t| {
+            let n = r.n();
+            let o = (n - prev) * 0.6;
+            prev = n;
+            o * (-t * 9.0).exp()
+        })
+    };
+    let b808 = {
+        let mut ph = 0.0f32;
+        mk("808", 1.1, move |t| {
+            ph += TAU * (38.0 + 40.0 * (-t * 18.0).exp()) / sr;
+            (ph.sin() * 1.6).tanh() * (-t * 2.8).exp() * 0.9
+        })
+    };
+    let perc = {
+        let mut ph = 0.0f32;
+        mk("Perc", 0.2, move |t| {
+            ph += TAU * 900.0 * (1.0 + 0.3 * (-t * 40.0).exp()) / sr;
+            ph.sin() * (-t * 30.0).exp() * 0.6
+        })
+    };
+    let stab = chord("Stab", 220.0, 0.6);
+    Lib { drums: vec![kick, snare, clap, hat, ohat, b808, perc, stab] }
+}
+
+fn chord(name: &str, f: f32, len: f32) -> Sample {
+    let sr = SR as f32;
+    let (mut ph, mut lp) = ([0.0f32; 3], 0.0f32);
+    let ratios = [1.0, 1.189, 1.498];
+    mk(name, len, move |t| {
+        let mut x = 0.0;
+        for k in 0..3 {
+            ph[k] = (ph[k] + f * ratios[k] / sr).fract();
+            x += ph[k] * 2.0 - 1.0;
+        }
+        lp += 0.18 * (x / 3.0 - lp);
+        lp * (t * 400.0).min(1.0) * (-t * 6.0).exp() * 1.4
+    })
+}
+
+fn bass(freq: f32, len: f32) -> Sample {
+    let sr = SR as f32;
+    let mut ph = 0.0f32;
+    mk("bass", len, move |t| {
+        ph += TAU * freq / sr;
+        (ph.sin() + 0.35 * (2.0 * ph).sin()) * (-t * 4.0).exp() * (1.0 - (-t * 300.0).exp()) * 0.9
+    })
+}
+
+fn mix_into(dst: &mut [f32], src: &Sample, frame: usize, gain: f32) {
+    let st = frame * 2;
+    for (k, v) in src.data.iter().enumerate() {
+        if st + k >= dst.len() {
+            break;
+        }
+        dst[st + k] += v * gain;
+    }
+}
+
+pub fn parse_pat(s: &str) -> [bool; 16] {
+    let mut a = [false; 16];
+    for (i, c) in s.chars().take(16).enumerate() {
+        a[i] = c == 'x';
+    }
+    a
+}
+
+/// Sıra: kick, snare, clap, hat, open hat, 808, perc, stab
+pub const PRESETS: [(&str, [&str; 8]); 3] = [
+    ("House", ["x...x...x...x...", "................", "....x.......x...", "x.x.x.x.x.x.x.x.", "..x...x...x...x.", "................", "...x..x....x..x.", "..x.....x.....x."]),
+    ("Trap", ["x.....x...x.....", "................", "........x.......", "xxxxxxxxxxxxxxxx", ".............x..", "x.....x...x.....", "...........x....", "................"]),
+    ("Boom Bap", ["x..x......x.....", "....x.......x...", "................", "x.x.x.x.x.x.x.x.", "..............x.", "x..x......x.....", "......x.........", "................"]),
+];
+
+#[allow(clippy::too_many_arguments)]
+fn render_track(name: &str, bpm: f32, bars: usize, pat: &[&str; 8], bass_pat: &str, chord_pat: &str, roots: &[f32], drums: &[Sample]) -> Sample {
+    let sr = SR as f64;
+    let step = 60.0 / bpm as f64 / 4.0 * sr;
+    let total = (bars * 16) as f64 * step;
+    let mut dst = vec![0f32; (total as usize + SR as usize) * 2];
+    let pats: Vec<[bool; 16]> = pat.iter().map(|s| parse_pat(s)).collect();
+    let (bp, cp) = (parse_pat(bass_pat), parse_pat(chord_pat));
+    for bar in 0..bars {
+        let root = roots[bar % roots.len()];
+        let bn = bass(root, (step * 3.0 / sr) as f32);
+        let ch = chord("c", root * 4.0, 0.4);
+        for s in 0..16 {
+            let at = ((bar * 16 + s) as f64 * step) as usize;
+            for &p in &[0usize, 1, 2, 3, 4, 6] {
+                if pats[p][s] {
+                    mix_into(&mut dst, &drums[p], at, 0.7);
+                }
+            }
+            if bp[s] {
+                mix_into(&mut dst, &bn, at, 0.8);
+            }
+            if cp[s] {
+                mix_into(&mut dst, &ch, at, 0.3);
+            }
+        }
+    }
+    for v in dst.iter_mut() {
+        *v = (*v * 0.9).tanh();
+    }
+    let mut s = Sample::from_data(name, dst, SR);
+    s.bpm = bpm;
+    s.grid = 0.0;
+    s
+}
+
+/// DJ deck'leri için 3 hazır demo parça (16 ölçü).
+pub fn build_demos(drums: &[Sample]) -> Vec<Sample> {
+    vec![
+        render_track("Demo House 124", 124.0, 16, &PRESETS[0].1, "x.xx.xx.x.xx.xx.", "..x.....x.....x.", &[55.0, 43.65, 65.41, 49.0], drums),
+        render_track("Demo Trap 140", 140.0, 16, &PRESETS[1].1, "x.....x...x.....", "........x.......", &[41.2, 41.2, 49.0, 36.71], drums),
+        render_track("Demo Boom Bap 92", 92.0, 16, &PRESETS[2].1, "x..x......x.....", "x.......x.......", &[55.0, 49.0, 43.65, 41.2], drums),
+    ]
+}
+
+// ───────────────────────── Motor ─────────────────────────
+
 pub struct Clip {
     pub s: Sample,
     pub start_beat: f64,
@@ -112,9 +364,9 @@ pub struct Clip {
 
 impl Clip {
     pub fn new(s: Sample) -> Self {
-        Self { s, start_beat: 0.0, vol: 1.0, mute: false, solo: false, rate: 1.0, sync: false, src_bpm: 120.0 }
+        let src_bpm = if s.bpm > 0.0 { s.bpm } else { 120.0 };
+        Self { s, start_beat: 0.0, vol: 1.0, mute: false, solo: false, rate: 1.0, sync: false, src_bpm }
     }
-    /// Çalma hızı çarpanı (sync açıksa proje BPM'ine göre).
     pub fn eff_rate(&self, bpm: f32) -> f32 {
         if self.sync { bpm / self.src_bpm.max(1.0) } else { self.rate }
     }
@@ -126,16 +378,138 @@ pub struct Pad {
 }
 
 struct Voice {
-    pad: usize,
+    data: Arc<Vec<f32>>,
+    rate: u32,
     pos: f64,
+    gain: f32,
+}
+
+#[derive(Default)]
+struct DeckState {
+    lp1: [f32; 2],
+    lp2: [f32; 2],
+    f: [[f32; 2]; 2],
+}
+
+fn lp(st: &mut f32, x: f32, a: f32) -> f32 {
+    *st += a * (x - *st);
+    *st
+}
+
+pub struct Deck {
+    pub s: Option<Sample>,
+    pub playing: bool,
+    pub pos: f64,
+    pub vol: f32,
+    pub tempo: f32,
+    pub bpm: f32,
+    pub grid: f64,
+    pub cue_main: f64,
+    pub cues: [Option<f64>; 4],
+    pub loop_on: bool,
+    pub loop_in: f64,
+    pub loop_out: f64,
+    pub eq: [f32; 3],
+    pub filter: f32,
+    st: DeckState,
+}
+
+impl Deck {
+    pub fn new() -> Self {
+        Self {
+            s: None, playing: false, pos: 0.0, vol: 1.0, tempo: 1.0, bpm: 120.0, grid: 0.0, cue_main: 0.0,
+            cues: [None; 4], loop_on: false, loop_in: 0.0, loop_out: 0.0, eq: [1.0; 3], filter: 0.0, st: DeckState::default(),
+        }
+    }
+    pub fn load(&mut self, s: Sample) {
+        self.bpm = if s.bpm > 0.0 { s.bpm } else { 120.0 };
+        self.grid = s.grid;
+        self.pos = s.grid * s.rate as f64;
+        self.cue_main = self.pos;
+        self.cues = [None; 4];
+        self.loop_on = false;
+        self.tempo = 1.0;
+        self.playing = false;
+        self.s = Some(s);
+    }
+    pub fn eff_bpm(&self) -> f32 {
+        if self.s.is_some() { self.bpm * self.tempo } else { 0.0 }
+    }
+    pub fn beat_frames(&self) -> f64 {
+        self.s.as_ref().map(|s| 60.0 / self.bpm as f64 * s.rate as f64).unwrap_or(1.0)
+    }
+    pub fn snap(&self, pos: f64) -> f64 {
+        let Some(s) = &self.s else { return pos };
+        let bl = self.beat_frames();
+        let off = self.grid * s.rate as f64;
+        off + ((pos - off) / bl).round() * bl
+    }
+    pub fn set_loop(&mut self, beats: f64) {
+        self.loop_in = self.snap(self.pos);
+        self.loop_out = self.loop_in + beats * self.beat_frames();
+        self.loop_on = true;
+    }
+    pub fn secs(&self) -> f64 {
+        self.s.as_ref().map(|s| self.pos / s.rate as f64).unwrap_or(0.0)
+    }
+
+    fn frame(&mut self, out_rate: f64) -> (f32, f32) {
+        let Some(s) = &self.s else { return (0.0, 0.0) };
+        if !self.playing {
+            return (0.0, 0.0);
+        }
+        let i = self.pos as usize;
+        if i + 1 >= s.frames() {
+            self.playing = false;
+            return (0.0, 0.0);
+        }
+        let f = (self.pos - i as f64) as f32;
+        let d = &s.data;
+        let x = [d[i * 2] * (1.0 - f) + d[i * 2 + 2] * f, d[i * 2 + 1] * (1.0 - f) + d[i * 2 + 3] * f];
+        let sr = out_rate as f32;
+        let a1 = 1.0 - (-TAU * 250.0 / sr).exp();
+        let a2 = 1.0 - (-TAU * 2500.0 / sr).exp();
+        let fk = self.filter;
+        let (fa, hp) = if fk.abs() < 0.03 {
+            (0.0, false)
+        } else if fk < 0.0 {
+            (1.0 - (-TAU * 20000.0 * 0.01f32.powf(-fk) / sr).exp(), false)
+        } else {
+            (1.0 - (-TAU * 20.0 * 400.0f32.powf(fk) / sr).exp(), true)
+        };
+        let mut out = [0.0f32; 2];
+        for ch in 0..2 {
+            let lo = lp(&mut self.st.lp1[ch], x[ch], a1);
+            let lm = lp(&mut self.st.lp2[ch], x[ch], a2);
+            let mut y = lo * self.eq[0] + (lm - lo) * self.eq[1] + (x[ch] - lm) * self.eq[2];
+            if fa > 0.0 {
+                self.st.f[0][ch] += fa * (y - self.st.f[0][ch]);
+                self.st.f[1][ch] += fa * (self.st.f[0][ch] - self.st.f[1][ch]);
+                let l = self.st.f[1][ch];
+                y = if hp { y - l } else { l };
+            }
+            out[ch] = y * self.vol;
+        }
+        self.pos += self.tempo as f64 * s.rate as f64 / out_rate;
+        if self.loop_on && self.loop_out > self.loop_in && self.pos >= self.loop_out {
+            self.pos -= self.loop_out - self.loop_in;
+        }
+        (out[0], out[1])
+    }
 }
 
 pub struct Engine {
     pub clips: Vec<Clip>,
     pub pads: Vec<Pad>,
     pub steps: Vec<[bool; 16]>,
+    pub decks: [Deck; 2],
+    pub xfade: f32,
+    pub fx_on: bool,
+    pub fx_mix: f32,
+    pub fx_fb: f32,
+    pub fx_time: f32,
     pub playing: bool,
-    /// Zaman çizgisi konumu (beat cinsinden)
+    /// Stüdyo zaman çizgisi konumu (beat)
     pub pos: f64,
     pub bpm: f32,
     pub master: f32,
@@ -145,6 +519,8 @@ pub struct Engine {
     pub peak: f32,
     last_step: i64,
     voices: Vec<Voice>,
+    echo: Vec<(f32, f32)>,
+    echo_w: usize,
 }
 
 impl Engine {
@@ -153,22 +529,48 @@ impl Engine {
             clips: vec![],
             pads: (0..8).map(|_| Pad { s: None, vol: 1.0 }).collect(),
             steps: vec![[false; 16]; 8],
+            decks: [Deck::new(), Deck::new()],
+            xfade: 0.5,
+            fx_on: false,
+            fx_mix: 0.4,
+            fx_fb: 0.45,
+            fx_time: 0.375,
             playing: false,
             pos: 0.0,
             bpm: 120.0,
             master: 0.8,
             loop_on: false,
             loop_beats: 16.0,
-            out_rate: 44100.0,
+            out_rate: SR as f64,
             peak: 0.0,
             last_step: -1,
             voices: vec![],
+            echo: vec![(0.0, 0.0); 192_000 * 2],
+            echo_w: 0,
         }
     }
 
+    fn push_voice(&mut self, s: &Sample, gain: f32) {
+        if self.voices.len() < 64 {
+            self.voices.push(Voice { data: s.data.clone(), rate: s.rate, pos: 0.0, gain });
+        }
+    }
     pub fn trigger(&mut self, n: usize) {
-        if self.pads[n].s.is_some() {
-            self.voices.push(Voice { pad: n, pos: 0.0 });
+        if let Some(s) = self.pads[n].s.clone() {
+            let g = self.pads[n].vol;
+            self.push_voice(&s, g);
+        }
+    }
+    pub fn audition(&mut self, s: &Sample) {
+        self.push_voice(s, 1.0);
+    }
+    /// Hazır ritim desenini yükler; geçersiz indeks = temizle.
+    pub fn preset(&mut self, i: usize) {
+        for p in 0..8 {
+            self.steps[p] = if i < PRESETS.len() { parse_pat(PRESETS[i].1[p]) } else { [false; 16] };
+        }
+        if i < PRESETS.len() && self.bpm == 120.0 {
+            self.bpm = [124.0, 140.0, 92.0][i];
         }
     }
     pub fn stop(&mut self) {
@@ -216,37 +618,50 @@ impl Engine {
                 self.last_step = step;
                 let k = step.rem_euclid(16) as usize;
                 for p in 0..self.steps.len() {
-                    if self.steps[p][k] && self.pads[p].s.is_some() {
-                        self.voices.push(Voice { pad: p, pos: 0.0 });
+                    if self.steps[p][k] {
+                        self.trigger(p);
                     }
                 }
             }
             self.pos += bpm / 60.0 / self.out_rate;
         }
 
+        // DJ deck'leri + crossfader (eşit güç)
+        let or = self.out_rate;
+        let (ga, gb) = ((self.xfade * FRAC_PI_2).cos(), (self.xfade * FRAC_PI_2).sin());
+        let (al, ar) = self.decks[0].frame(or);
+        let (bl, br) = self.decks[1].frame(or);
+        l += al * ga + bl * gb;
+        r += ar * ga + br * gb;
+
+        // sample sesleri (pad / önizleme)
         let mut i = 0;
         while i < self.voices.len() {
-            let pad = &self.pads[self.voices[i].pad];
-            let done = match &pad.s {
-                Some(s) => {
-                    let p = self.voices[i].pos as usize;
-                    if p + 1 < s.frames() {
-                        l += s.data[p * 2] * pad.vol;
-                        r += s.data[p * 2 + 1] * pad.vol;
-                        self.voices[i].pos += s.rate as f64 / self.out_rate;
-                        false
-                    } else {
-                        true
-                    }
-                }
-                None => true,
-            };
-            if done {
-                self.voices.swap_remove(i);
-            } else {
+            let v = &mut self.voices[i];
+            let p = v.pos as usize;
+            if p + 1 < v.data.len() / 2 {
+                l += v.data[p * 2] * v.gain;
+                r += v.data[p * 2 + 1] * v.gain;
+                v.pos += v.rate as f64 / or;
                 i += 1;
+            } else {
+                self.voices.swap_remove(i);
             }
         }
+
+        // Echo efekti
+        let len = self.echo.len();
+        let d = ((self.fx_time as f64 * or) as usize).clamp(1, len - 1);
+        let (el, er) = self.echo[(self.echo_w + len - d) % len];
+        if self.fx_on {
+            self.echo[self.echo_w] = (l + el * self.fx_fb, r + er * self.fx_fb);
+            l += el * self.fx_mix;
+            r += er * self.fx_mix;
+        } else {
+            self.echo[self.echo_w] = (l * 0.0, r * 0.0);
+        }
+        self.echo_w = (self.echo_w + 1) % len;
+
         let (l, r) = ((l * self.master).tanh(), (r * self.master).tanh());
         self.peak = (self.peak * 0.9995).max(l.abs()).max(r.abs());
         (l, r)
@@ -286,4 +701,40 @@ pub fn start(engine: Arc<Mutex<Engine>>) -> Result<cpal::Stream, String> {
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demos_have_detectable_bpm_and_deck_makes_sound() {
+        let lib = build_lib();
+        assert_eq!(lib.drums.len(), 8);
+        let demos = build_demos(&lib.drums);
+        for (d, want) in demos.iter().zip([124.0f32, 140.0, 92.0]) {
+            let (b, _) = detect_bpm(d);
+            let ok = [b, b * 2.0, b / 2.0].iter().any(|x| (x - want).abs() < 2.5);
+            println!("{} -> {b}", d.name);
+            assert!(ok, "{}: bulunan {b}, beklenen {want}", d.name);
+        }
+        let mut e = Engine::new();
+        e.decks[0].load(demos[0].clone());
+        e.decks[0].playing = true;
+        e.xfade = 0.0;
+        let mut peak = 0.0f32;
+        for _ in 0..44100 {
+            let (l, _) = e.frame_out();
+            peak = peak.max(l.abs());
+        }
+        assert!(peak > 0.05, "deck sessiz: {peak}");
+        e.trigger(0);
+        e.pads[0].s = Some(lib.drums[0].clone());
+        e.trigger(0);
+        let mut p2 = 0.0f32;
+        for _ in 0..4410 {
+            p2 = p2.max(e.frame_out().0.abs());
+        }
+        assert!(p2 > 0.05);
+    }
 }
