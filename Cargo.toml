@@ -1,6 +1,6 @@
 [package]
 name = "haes"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Haes - canlı beatmaker"
 license = "MIT"
@@ -9,7 +9,11 @@ license = "MIT"
 eframe = "0.29"
 cpal = "0.15"
 rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
 symphonia = { version = "0.5", features = ["all"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
 
 [profile.release]
 opt-level = 3

@@ -1,7 +1,7 @@
 use cpal::traits::*;
 use std::{
     fs::File,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use symphonia::core::{
@@ -77,6 +77,28 @@ pub fn decode(path: &Path) -> Result<Sample, String> {
     Ok(Sample { name, data: Arc::new(out), rate, peaks })
 }
 
+/// M3U / M3U8 playlist dosyasındaki şarkı yollarını sırayla döndürür.
+pub fn parse_m3u(path: &Path) -> Vec<PathBuf> {
+    let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let txt = String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).to_string();
+    txt.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let p = PathBuf::from(l);
+            if p.is_absolute() { p } else { base.join(p) }
+        })
+        .collect()
+}
+
+pub fn is_playlist(p: &Path) -> bool {
+    matches!(
+        p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("m3u") | Some("m3u8")
+    )
+}
+
 pub struct Clip {
     pub s: Sample,
     pub start_beat: f64,
@@ -120,6 +142,7 @@ pub struct Engine {
     pub loop_on: bool,
     pub loop_beats: f64,
     pub out_rate: f64,
+    pub peak: f32,
     last_step: i64,
     voices: Vec<Voice>,
 }
@@ -137,6 +160,7 @@ impl Engine {
             loop_on: false,
             loop_beats: 16.0,
             out_rate: 44100.0,
+            peak: 0.0,
             last_step: -1,
             voices: vec![],
         }
@@ -223,7 +247,9 @@ impl Engine {
                 i += 1;
             }
         }
-        ((l * self.master).tanh(), (r * self.master).tanh())
+        let (l, r) = ((l * self.master).tanh(), (r * self.master).tanh());
+        self.peak = (self.peak * 0.9995).max(l.abs()).max(r.abs());
+        (l, r)
     }
 }
 

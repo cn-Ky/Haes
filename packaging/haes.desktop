@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Haes
+Comment=Canlı beatmaker
+Exec=haes
+Icon=haes
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+StartupWMClass=haes
