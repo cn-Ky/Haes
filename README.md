@@ -29,29 +29,5 @@ Desteklenen formatlar: MP3, WAV, FLAC, OGG, M4A, AAC. Pencereye sürükle-bırak
 | Space | Oynat / duraklat (Stüdyo) |
 | Q W E R A S D F | Pad tetikle |
 
-## Kurulum (release dosyaları)
-- **Windows:** `haes-windows-x64.zip` içindeki `haes.exe`. Terminal açılmaz.
-- **macOS:** `haes-macos-arm64.dmg` (Apple Silicon) veya `haes-macos-x64.dmg` (Intel). Aç, Haes'i Applications'a sürükle.
-  Uygulama imzasız olduğu için ilk açılışta "hasarlı" uyarısı çıkarsa Terminal'de bir kez şunu çalıştır:
-  `xattr -cr /Applications/Haes.app` ve ardından sağ tık > Aç.
-- **Linux:** `haes-linux-x64.tar.gz` içinde `./install.sh` çalıştır, uygulama menüsünde ikonuyla görünür.
-
-## Derleme
-```
-cargo run --release
-cargo test --release
-```
-Linux için: `sudo apt-get install libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`
-
-## Release yayınlama
-```
-git tag v0.4.0
-git push origin v0.4.0
-```
-
-## Yol haritası
-Kilitsiz ses motoru, pitch korumalı time-stretch (key lock), reverb/flanger, MIDI kontrolcü,
-proje kaydetme, beat-quantize sync.
-
 ## Lisans
 MIT
