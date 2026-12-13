@@ -576,7 +576,44 @@ pub struct Transition {
     frames: f64,
 }
 
+/// Reverb (4 tarak filtresi) ve flanger için tamponlar.
+struct Room {
+    comb: [(Vec<(f32, f32)>, usize); 4],
+    fl: Vec<(f32, f32)>,
+    w: usize,
+    lfo: f32,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self { comb: [1557, 1867, 2251, 2687].map(|n| (vec![(0.0, 0.0); n], 0)), fl: vec![(0.0, 0.0); 2048], w: 0, lfo: 0.0 }
+    }
+    fn run(&mut self, mut l: f32, mut r: f32, rev: f32, flg: f32, sr: f32) -> (f32, f32) {
+        self.lfo = (self.lfo + 0.25 / sr).fract();
+        let d = (sr * (0.001 + 0.0035 * (0.5 + 0.5 * (TAU * self.lfo).sin()))) as usize;
+        let n = self.fl.len();
+        let (dl, dr) = self.fl[(self.w + n - d.min(n - 1)) % n];
+        self.fl[self.w] = (l + dl * 0.5 * flg, r + dr * 0.5 * flg);
+        self.w = (self.w + 1) % n;
+        l += dl * flg;
+        r += dr * flg;
+        let (mut wl, mut wr) = (0.0, 0.0);
+        for (buf, i) in self.comb.iter_mut() {
+            let (a, b) = buf[*i];
+            wl += a;
+            wr += b;
+            // kanallar çapraz beslenir: geniş stereo kuyruk
+            buf[*i] = (l * rev + b * 0.8, r * rev + a * 0.8);
+            *i = (*i + 1) % buf.len();
+        }
+        (l + wl * 0.22, r + wr * 0.22)
+    }
+}
+
 pub struct Engine {
+    pub reverb: f32,
+    pub flanger: f32,
+    room: Room,
     pub loops: Vec<LoopFx>,
     pub queue: VecDeque<Sample>,
     pub automix: bool,
@@ -612,6 +649,9 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
+            reverb: 0.0,
+            flanger: 0.0,
+            room: Room::new(),
             loops: vec![],
             queue: VecDeque::new(),
             automix: false,
@@ -863,6 +903,7 @@ impl Engine {
         }
         self.echo_w = (self.echo_w + 1) % len;
 
+        let (l, r) = self.room.run(l, r, self.reverb, self.flanger, or as f32);
         let (l, r) = ((l * self.master).tanh(), (r * self.master).tanh());
         self.peak = (self.peak * 0.9995).max(l.abs()).max(r.abs());
         (l, r)

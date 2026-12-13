@@ -18,8 +18,11 @@ const BEATS: f32 = 128.0;
 const KEYS: [Key; 8] = [Key::Q, Key::W, Key::E, Key::R, Key::A, Key::S, Key::D, Key::F];
 const KEY_NAMES: [&str; 8] = ["Q", "W", "E", "R", "A", "S", "D", "F"];
 const FX_KEYS: [Key; 7] = [Key::Z, Key::X, Key::C, Key::V, Key::B, Key::N, Key::M];
-const ORANGE: Color32 = Color32::from_rgb(255, 140, 0);
-const DECK_COL: [Color32; 2] = [Color32::from_rgb(255, 140, 0), Color32::from_rgb(70, 170, 255)];
+const ORANGE: Color32 = Color32::from_rgb(255, 158, 44);
+const BG: Color32 = Color32::from_rgb(12, 14, 22);
+const PANEL: Color32 = Color32::from_rgb(22, 26, 38);
+const EDGE: Color32 = Color32::from_rgb(48, 56, 78);
+const DECK_COL: [Color32; 2] = [Color32::from_rgb(255, 158, 44), Color32::from_rgb(44, 212, 255)];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -95,14 +98,15 @@ fn load_icon() -> (Vec<u8>, u32, u32) {
 
 fn theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(20, 20, 26);
-    v.window_fill = Color32::from_rgb(26, 26, 33);
-    v.extreme_bg_color = Color32::from_rgb(13, 13, 17);
+    v.panel_fill = BG;
+    v.window_fill = PANEL;
+    v.extreme_bg_color = Color32::from_rgb(6, 8, 14);
     v.selection.bg_fill = ORANGE;
     v.selection.stroke = Stroke::new(1.0_f32, Color32::BLACK);
-    v.widgets.noninteractive.bg_fill = Color32::from_rgb(20, 20, 26);
-    v.widgets.inactive.bg_fill = Color32::from_gray(42);
-    v.widgets.inactive.weak_bg_fill = Color32::from_gray(42);
+    v.widgets.noninteractive.bg_fill = PANEL;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, EDGE);
+    v.widgets.inactive.bg_fill = EDGE;
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 40, 58);
     v.widgets.hovered.bg_fill = Color32::from_gray(62);
     v.widgets.hovered.weak_bg_fill = Color32::from_gray(62);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ORANGE);
@@ -119,15 +123,86 @@ fn theme(ctx: &egui::Context) {
     ctx.set_style(s);
 }
 
-fn vslider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, reset: f32) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().slider_width = 90.0;
-        let r = ui.add(Slider::new(&mut *v, range).vertical().show_value(false));
-        if r.double_clicked() {
-            *v = reset;
+/// Döner düğme: sürükle = ayarla, çift tık = sıfırla.
+fn knob(ui: &mut egui::Ui, label: &str, v: &mut f32, min: f32, max: f32, reset: f32, col: Color32) {
+    let (r, p) = ui.allocate_painter(vec2(58.0, 70.0), Sense::click_and_drag());
+    if r.dragged() {
+        *v = (*v + (r.drag_delta().x - r.drag_delta().y) * (max - min) / 150.0).clamp(min, max);
+    }
+    if r.double_clicked() {
+        *v = reset;
+    }
+    let c = r.rect.center_top() + vec2(0.0, 27.0);
+    let ang = |x: f32| (135.0 + 270.0 * (x - min) / (max - min)).to_radians();
+    let at = |a: f32, rad: f32| c + vec2(a.cos(), a.sin()) * rad;
+    let arc = |from: f32, to: f32, col: Color32| {
+        let pts = (0..=32).map(|i| at(from + (to - from) * i as f32 / 32.0, 23.0)).collect();
+        p.add(egui::Shape::line(pts, Stroke::new(3.5_f32, col)));
+    };
+    arc(ang(min), ang(max), EDGE);
+    arc(ang(reset), ang(*v), col);
+    p.circle(c, 17.0, Color32::from_rgb(34, 40, 58), Stroke::new(1.0_f32, if r.hovered() { col } else { EDGE }));
+    p.line_segment([at(ang(*v), 6.0), at(ang(*v), 16.0)], Stroke::new(3.0_f32, Color32::WHITE));
+    p.text(r.rect.center_bottom(), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), Color32::GRAY);
+}
+
+/// Dönen plak. Sürükleyerek parçayı ileri/geri itebilirsin.
+fn platter(ui: &mut egui::Ui, d: &mut Deck, col: Color32) {
+    let (r, p) = ui.allocate_painter(vec2(136.0, 136.0), Sense::drag());
+    let c = r.rect.center();
+    if let (true, Some(s)) = (r.dragged(), &d.s) {
+        d.pos = (d.pos + r.drag_delta().x as f64 * 0.005 * s.rate as f64).clamp(0.0, s.frames() as f64);
+    }
+    p.circle(c, 66.0, Color32::from_rgb(5, 6, 10), Stroke::new(3.0_f32, if d.playing { col } else { EDGE }));
+    for k in 0..6 {
+        p.circle_stroke(c, 32.0 + k as f32 * 5.5, Stroke::new(1.0_f32, Color32::from_gray(28)));
+    }
+    p.circle_filled(c, 25.0, col.gamma_multiply(0.85));
+    let a = (d.secs() * 33.333 / 60.0).fract() as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let dir = vec2(a.cos(), a.sin());
+    p.line_segment([c + dir * 8.0, c + dir * 62.0], Stroke::new(3.0_f32, Color32::WHITE));
+    p.circle_filled(c, 4.0, BG);
+}
+
+/// Oynatma başlığının çevresindeki 8 saniye, beat çizgileriyle. Tiz içerik beyaza kayar.
+fn zoom_wave(ui: &mut egui::Ui, d: &Deck, col: Color32) {
+    let (r, p) = ui.allocate_painter(vec2(ui.available_width(), 84.0), Sense::hover());
+    let rc = r.rect;
+    p.rect_filled(rc, 6.0, Color32::from_rgb(6, 8, 14));
+    let Some(s) = &d.s else { return };
+    let span = 8.0 * s.rate as f64;
+    let start = d.pos - span / 2.0;
+    let per = span / rc.width() as f64 * 3.0;
+    let mut i = 0;
+    while (i as f32) * 3.0 < rc.width() {
+        let a = start + i as f64 * per;
+        let x = rc.left() + i as f32 * 3.0;
+        i += 1;
+        if a < 0.0 || (a + per) as usize >= s.frames() {
+            continue;
         }
-        ui.label(RichText::new(label).small());
-    });
+        let (mut peak, mut diff, mut sum) = (0.0f32, 0.0f32, 0.0f32);
+        for f in (a as usize..(a + per) as usize).step_by(4) {
+            let v = s.data[f * 2];
+            peak = peak.max(v.abs());
+            sum += v.abs();
+            diff += (v - s.data[f * 2 + 2]).abs();
+        }
+        let hi = (diff / sum.max(0.001) * 2.0).min(1.0);
+        let mix = |c: u8| (c as f32 + (255.0 - c as f32) * hi) as u8;
+        let h = peak.min(1.0) * rc.height() * 0.46;
+        p.line_segment([Pos2::new(x, rc.center().y - h), Pos2::new(x, rc.center().y + h)], Stroke::new(2.0_f32, Color32::from_rgb(mix(col.r()), mix(col.g()), mix(col.b()))));
+    }
+    let off = d.grid * s.rate as f64;
+    let bl = d.beat_frames();
+    let mut k = ((start - off) / bl).ceil() as i64;
+    while off + k as f64 * bl < start + span {
+        let x = rc.left() + ((off + k as f64 * bl - start) / span) as f32 * rc.width();
+        let h = if k.rem_euclid(4) == 0 { rc.height() } else { 8.0 };
+        p.line_segment([Pos2::new(x, rc.top()), Pos2::new(x, rc.top() + h)], Stroke::new(1.0_f32, Color32::from_white_alpha(70)));
+        k += 1;
+    }
+    p.line_segment([rc.center_top(), rc.center_bottom()], Stroke::new(2.0_f32, Color32::from_rgb(255, 60, 90)));
 }
 
 fn deck_ui(ui: &mut egui::Ui, id: usize, d: &mut Deck, other_bpm: f32, demos: &[Sample], open: &mut Option<Target>, col: Color32) {
@@ -149,8 +224,9 @@ fn deck_ui(ui: &mut egui::Ui, id: usize, d: &mut Deck, other_bpm: f32, demos: &[
         });
     });
 
-    // Dalga formu (tıkla = ileri/geri sar)
-    let (r, p) = ui.allocate_painter(vec2(ui.available_width(), 96.0), Sense::click_and_drag());
+    zoom_wave(ui, d, col);
+    // Genel görünüm (tıkla = ileri/geri sar)
+    let (r, p) = ui.allocate_painter(vec2(ui.available_width(), 34.0), Sense::click_and_drag());
     p.rect_filled(r.rect, 4.0, Color32::from_rgb(13, 13, 17));
     if let Some(s) = &d.s {
         let (w, n, tot) = (r.rect.width(), s.peaks.len(), s.frames() as f64);
@@ -188,6 +264,9 @@ fn deck_ui(ui: &mut egui::Ui, id: usize, d: &mut Deck, other_bpm: f32, demos: &[
         ui.label(")");
     });
 
+    ui.horizontal(|ui| {
+    platter(ui, d, col);
+    ui.vertical(|ui| {
     ui.horizontal(|ui| {
         let pb = egui::Button::new(RichText::new(if d.playing { "⏸ DURDUR" } else { "▶ ÇAL" }).strong().color(if d.playing { Color32::BLACK } else { Color32::WHITE }))
             .fill(if d.playing { col } else { Color32::from_gray(50) })
@@ -250,19 +329,15 @@ fn deck_ui(ui: &mut egui::Ui, id: usize, d: &mut Deck, other_bpm: f32, demos: &[
         }
     });
 
+    });
+    });
+
     ui.horizontal(|ui| {
-        vslider(ui, "VOL", &mut d.vol, 0.0..=1.2, 1.0);
-        vslider(ui, "HIGH", &mut d.eq[2], 0.0..=1.5, 1.0);
-        vslider(ui, "MID", &mut d.eq[1], 0.0..=1.5, 1.0);
-        vslider(ui, "LOW", &mut d.eq[0], 0.0..=1.5, 1.0);
-        ui.vertical(|ui| {
-            ui.label(RichText::new("FİLTRE (◀ LP · HP ▶)").small());
-            ui.spacing_mut().slider_width = 150.0;
-            let r = ui.add(Slider::new(&mut d.filter, -1.0..=1.0).show_value(false));
-            if r.double_clicked() {
-                d.filter = 0.0;
-            }
-        });
+        knob(ui, "VOL", &mut d.vol, 0.0, 1.2, 1.0, col);
+        knob(ui, "HIGH", &mut d.eq[2], 0.0, 1.5, 1.0, col);
+        knob(ui, "MID", &mut d.eq[1], 0.0, 1.5, 1.0, col);
+        knob(ui, "LOW", &mut d.eq[0], 0.0, 1.5, 1.0, col);
+        knob(ui, "LP · HP", &mut d.filter, -1.0, 1.0, 0.0, col);
     });
 }
 
@@ -433,7 +508,7 @@ impl eframe::App for App {
                         e.queue.remove(i);
                     }
                     if e.queue.is_empty() {
-                        ui.label(RichText::new("kütüphaneden ≡ ile parça ekle").weak());
+                        ui.label(RichText::new("kütüphaneden “Sıra” ile parça ekle").weak());
                     }
                 });
                 ui.separator();
@@ -540,7 +615,7 @@ impl eframe::App for App {
         }
 
         // ---- Kütüphane (sağ) ----
-        egui::SidePanel::right("lib").exact_width(270.0).show(ctx, |ui| {
+        egui::SidePanel::right("lib").exact_width(300.0).show(ctx, |ui| {
             ui.heading("Kütüphane");
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::CollapsingHeader::new("🎵 Demo parçalar").default_open(true).show(ui, |ui| {
@@ -549,14 +624,14 @@ impl eframe::App for App {
                     }
                     for s in &self.demos {
                         ui.horizontal(|ui| {
-                            ui.label(short(&s.name, 17));
+                            ui.label(short(&s.name, 13));
                             if ui.small_button("A").clicked() {
                                 e.decks[0].load(s.clone());
                             }
                             if ui.small_button("B").clicked() {
                                 e.decks[1].load(s.clone());
                             }
-                            if ui.small_button("≡").on_hover_text("Mix sırasına ekle").clicked() {
+                            if ui.small_button("Sıra").on_hover_text("Mix sırasına ekle").clicked() {
                                 e.queue.push_back(s.clone());
                             }
                             if ui.small_button("+").on_hover_text("Stüdyo zaman çizgisine ekle").clicked() {
@@ -584,14 +659,14 @@ impl eframe::App for App {
                     for p in &self.user_files {
                         let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                         ui.horizontal(|ui| {
-                            ui.label(short(&name, 17));
+                            ui.label(short(&name, 15));
                             if ui.small_button("A").clicked() {
                                 to_load.push((Target::Deck(0), p.clone()));
                             }
                             if ui.small_button("B").clicked() {
                                 to_load.push((Target::Deck(1), p.clone()));
                             }
-                            if ui.small_button("≡").on_hover_text("Mix sırasına ekle").clicked() {
+                            if ui.small_button("Sıra").on_hover_text("Mix sırasına ekle").clicked() {
                                 to_load.push((Target::Queue, p.clone()));
                             }
                             if ui.small_button("+").clicked() {
@@ -610,7 +685,10 @@ impl eframe::App for App {
                 let bpms = [e.decks[0].eff_bpm(), e.decks[1].eff_bpm()];
                 ui.columns(2, |cols| {
                     for (i, ui) in cols.iter_mut().enumerate() {
-                        deck_ui(ui, i, &mut e.decks[i], bpms[1 - i], &self.demos, &mut open, DECK_COL[i]);
+                        let edge = if e.decks[i].playing { DECK_COL[i] } else { EDGE };
+                        egui::Frame::none().fill(PANEL).stroke(Stroke::new(1.5_f32, edge)).rounding(12.0).inner_margin(12.0).show(ui, |ui| {
+                            deck_ui(ui, i, &mut e.decks[i], bpms[1 - i], &self.demos, &mut open, DECK_COL[i]);
+                        });
                     }
                 });
                 ui.separator();
@@ -629,7 +707,11 @@ impl eframe::App for App {
                     ui.add(Slider::new(&mut e.fx_fb, 0.0..=0.9).text("tekrar"));
                     ui.add(Slider::new(&mut e.fx_time, 0.05..=1.0).text("süre"));
                 });
-                ui.label(RichText::new("Kısayollar: 1 / 2 = Deck A / B çal-durdur · ← → = crossfader · Q W E R A S D F = padler · Z X C V B N M = döngü efektleri").small().weak());
+                ui.horizontal(|ui| {
+                    knob(ui, "REVERB", &mut e.reverb, 0.0, 1.0, 0.0, ORANGE);
+                    knob(ui, "FLANGER", &mut e.flanger, 0.0, 0.9, 0.0, DECK_COL[1]);
+                });
+                ui.label(RichText::new("Kısayollar: 1 / 2 = Deck A / B çal-durdur · Sol/sağ ok = crossfader · Q W E R A S D F = padler · Z X C V B N M = döngü efektleri").small().weak());
               });
             });
         } else {
