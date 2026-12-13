@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod update;
 
 use audio::*;
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Slider, Stroke};
@@ -47,6 +48,9 @@ struct App {
     tx: mpsc::Sender<Loaded>,
     rx: mpsc::Receiver<Loaded>,
     msg: String,
+    update: Arc<Mutex<update::Status>>,
+    /// Güncelleme dosyayı değiştirmeden önceki program yolu
+    exe: PathBuf,
     follow: bool,
     logo: egui::TextureHandle,
     tab: Tab,
@@ -472,6 +476,23 @@ impl eframe::App for App {
                 ui.label("Master");
                 ui.add(Slider::new(&mut e.master, 0.0..=1.5).show_value(false));
                 ui.add(egui::ProgressBar::new(e.peak.min(1.0)).desired_width(70.0));
+                let status = self.update.lock().unwrap().clone();
+                match status {
+                    update::Status::Idle => {}
+                    update::Status::Downloading(v) => {
+                        ui.spinner();
+                        ui.label(format!("{v} indiriliyor…"));
+                    }
+                    update::Status::Ready(v) => {
+                        // Canlı performans kesilmesin: yeniden başlatma kullanıcıya bırakılır
+                        if ui.button(format!("{v} kuruldu, yeniden başlat")).clicked() && std::process::Command::new(&self.exe).spawn().is_ok() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                    update::Status::Failed(m) => {
+                        ui.colored_label(Color32::LIGHT_RED, "Güncelleme başarısız").on_hover_text(m);
+                    }
+                }
                 if !self.msg.is_empty() {
                     ui.colored_label(Color32::LIGHT_RED, &self.msg);
                 }
@@ -822,6 +843,9 @@ fn main() -> eframe::Result<()> {
         Ok(s) => (Some(s), String::new()),
         Err(e) => (None, format!("Ses: {e}")),
     };
+    let exe = std::env::current_exe().unwrap_or_default();
+    let status = Arc::new(Mutex::new(update::Status::default()));
+    update::spawn(status.clone());
     let icon = load_icon();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -839,7 +863,7 @@ fn main() -> eframe::Result<()> {
             theme(&cc.egui_ctx);
             let img = egui::ColorImage::from_rgba_unmultiplied([icon.1 as usize, icon.2 as usize], &icon.0);
             let logo = cc.egui_ctx.load_texture("logo", img, Default::default());
-            Ok(Box::new(App { eng, _stream: stream, tx, rx, msg, follow: true, logo, tab: Tab::Dj, lib, demos: vec![], user_files: vec![] }))
+            Ok(Box::new(App { update: status, exe, eng, _stream: stream, tx, rx, msg, follow: true, logo, tab: Tab::Dj, lib, demos: vec![], user_files: vec![] }))
         }),
     )
 }

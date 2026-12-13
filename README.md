@@ -46,11 +46,10 @@ cargo test --release
 ```
 Linux için: `sudo apt-get install libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev`
 
-## Release yayınlama
-```
-git tag v0.4.0
-git push origin v0.4.0
-```
+## Release yayınlama ve otomatik güncelleme
+`git tag v0.7.0 && git push origin v0.7.0` yeterli; `.github/workflows/release.yml` paketleri üretip yayımlar.
+Program açılışta son sürümü denetler, yenisi varsa indirip kurar; bir sonraki açılışta geçerli olur.
+Güncelleme için depo herkese açık olmalı. Elle derlenen kopyalar güncelleme denetlemez.
 
 ## Yol haritası
 Kilitsiz ses motoru, pitch korumalı time-stretch (key lock), reverb/flanger, MIDI kontrolcü,

@@ -1,11 +1,15 @@
 [package]
 name = "haes"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Haes - canlı beatmaker"
 license = "MIT"
 
 [dependencies]
+ureq = "2"
+serde_json = "1"
+sha2 = "0.10"
+self-replace = "1"
 eframe = "0.29"
 cpal = "0.15"
 rfd = "0.15"
