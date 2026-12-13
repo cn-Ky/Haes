@@ -11,6 +11,9 @@ Parti ve etkinliklerde kullanılan DJ/beatmaker cihazlarının dijital hali. Kay
 - Crossfader (eşit güç), master, seviye göstergesi, Echo efekti
 - Hazır demo parçalar (House 124, Trap 140, Boom Bap 92) ile hemen dene
 
+- Oto mix: sıradaki parçaya vuruşta başlayan, tempo eşli, bas takaslı geçiş (8/16/32 vuruş)
+- Vuruşa kilitli döngü efektleri (Z X C V B N M), 12 yeni ses, toplam 12 hazır ritim
+
 ## Stüdyo modu
 - 8 pad sampler (Q W E R A S D F), her pad için dahili ses seçimi veya kendi dosyan
 - 16 adımlı sequencer, hazır ritimler: House, Trap, Boom Bap

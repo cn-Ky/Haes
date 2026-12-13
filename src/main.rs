@@ -17,6 +17,7 @@ const RULER_H: f32 = 24.0;
 const BEATS: f32 = 128.0;
 const KEYS: [Key; 8] = [Key::Q, Key::W, Key::E, Key::R, Key::A, Key::S, Key::D, Key::F];
 const KEY_NAMES: [&str; 8] = ["Q", "W", "E", "R", "A", "S", "D", "F"];
+const FX_KEYS: [Key; 7] = [Key::Z, Key::X, Key::C, Key::V, Key::B, Key::N, Key::M];
 const ORANGE: Color32 = Color32::from_rgb(255, 140, 0);
 const DECK_COL: [Color32; 2] = [Color32::from_rgb(255, 140, 0), Color32::from_rgb(70, 170, 255)];
 
@@ -32,6 +33,7 @@ enum Target {
     Pad(usize),
     Deck(usize),
     Demo,
+    Queue,
 }
 
 type Loaded = (Target, Result<Sample, String>);
@@ -310,6 +312,7 @@ impl eframe::App for App {
                 Err(m) => self.msg = m,
                 Ok(s) => match t {
                     Target::Demo => self.demos.push(s),
+                    Target::Queue => self.eng.lock().unwrap().queue.push_back(s),
                     Target::Deck(i) => self.eng.lock().unwrap().decks[i].load(s),
                     Target::Pad(i) => self.eng.lock().unwrap().pads[i].s = Some(s),
                     Target::Clip(seq) => {
@@ -346,6 +349,13 @@ impl eframe::App for App {
                 }
                 if i.key_pressed(Key::ArrowRight) {
                     e.xfade = (e.xfade + 0.1).min(1.0);
+                }
+            }
+            for (n, k) in FX_KEYS.iter().enumerate() {
+                if i.key_pressed(*k) {
+                    if let Some(l) = e.loops.get_mut(n) {
+                        l.on = !l.on;
+                    }
                 }
             }
             for (n, k) in KEYS.iter().enumerate() {
@@ -393,17 +403,71 @@ impl eframe::App for App {
             });
         });
 
+        // ---- DJ: otomatik mix + döngü efektleri ----
+        if tab == Tab::Dj {
+            egui::TopBottomPanel::bottom("mix").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.toggle_value(&mut e.automix, "🔀 OTO MİX").on_hover_text("Parça biterken sıradakine tempo eşli geçer").changed() && !e.automix {
+                        e.cancel_mix();
+                    }
+                    ui.label("Geçiş:");
+                    for n in [8.0, 16.0, 32.0] {
+                        ui.selectable_value(&mut e.mix_beats, n, format!("{n} vuruş"));
+                    }
+                    if ui.button("⏭ Şimdi geç").clicked() && e.trans.is_none() {
+                        e.mix_now = true;
+                    }
+                    if let Some(t) = &e.trans {
+                        ui.add(egui::ProgressBar::new(t.p as f32).desired_width(160.0).text("geçiş"));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Sıra ({}):", e.queue.len()));
+                    let mut del = None;
+                    for (i, s) in e.queue.iter().enumerate() {
+                        if ui.small_button(format!("{}. {} ✖", i + 1, short(&s.name, 18))).clicked() {
+                            del = Some(i);
+                        }
+                    }
+                    if let Some(i) = del {
+                        e.queue.remove(i);
+                    }
+                    if e.queue.is_empty() {
+                        ui.label(RichText::new("kütüphaneden ≡ ile parça ekle").weak());
+                    }
+                });
+                ui.separator();
+                ui.label(RichText::new("Döngü efektleri (vuruşa kilitli)").strong());
+                egui::Grid::new("fx").num_columns(4).show(ui, |ui| {
+                    for (k, l) in e.loops.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            let key = ["Z", "X", "C", "V", "B", "N", "M"].get(k).copied().unwrap_or("");
+                            ui.add_sized([100.0, 22.0], egui::SelectableLabel::new(l.on, format!("{key} {}", l.s.name))).clicked().then(|| l.on = !l.on);
+                            ui.add(egui::DragValue::new(&mut l.beats).range(0.5..=32.0).speed(0.1).suffix(" v"));
+                            ui.spacing_mut().slider_width = 50.0;
+                            ui.add(Slider::new(&mut l.vol, 0.0..=1.2).show_value(false));
+                        });
+                        if k % 4 == 3 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            });
+        }
+
         // ---- Stüdyo: pad + sequencer ----
         if tab == Tab::Studio {
             egui::TopBottomPanel::bottom("pads").min_height(280.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Pad sampler + 16 adım sequencer").strong());
                     ui.label("Hazır ritim:");
-                    for (i, (n, _)) in PRESETS.iter().enumerate() {
-                        if ui.button(*n).clicked() {
-                            e.preset(i);
+                    egui::ComboBox::from_id_salt("preset").selected_text("seç…").height(400.0).show_ui(ui, |ui| {
+                        for (i, (n, bpm, _)) in PRESETS.iter().enumerate() {
+                            if ui.selectable_label(false, format!("{n}  ({bpm} BPM)")).clicked() {
+                                e.preset(i);
+                            }
                         }
-                    }
+                    });
                     if ui.button("Temizle").clicked() {
                         e.preset(99);
                     }
@@ -416,7 +480,7 @@ impl eframe::App for App {
                             e.trigger(p);
                         }
                         egui::ComboBox::from_id_salt(("padsel", p)).width(70.0).selected_text("ses").show_ui(ui, |ui| {
-                            for s in &self.lib.drums {
+                            for s in self.lib.drums.iter().chain(&self.lib.fx) {
                                 if ui.selectable_label(false, &s.name).clicked() {
                                     e.pads[p].s = Some(s.clone());
                                 }
@@ -492,6 +556,9 @@ impl eframe::App for App {
                             if ui.small_button("B").clicked() {
                                 e.decks[1].load(s.clone());
                             }
+                            if ui.small_button("≡").on_hover_text("Mix sırasına ekle").clicked() {
+                                e.queue.push_back(s.clone());
+                            }
                             if ui.small_button("+").on_hover_text("Stüdyo zaman çizgisine ekle").clicked() {
                                 let mut c = Clip::new(s.clone());
                                 c.sync = true;
@@ -501,7 +568,7 @@ impl eframe::App for App {
                     }
                 });
                 egui::CollapsingHeader::new("🥁 Davul / ses efektleri").default_open(true).show(ui, |ui| {
-                    for s in &self.lib.drums {
+                    for s in self.lib.drums.iter().chain(&self.lib.fx) {
                         ui.horizontal(|ui| {
                             ui.label(&s.name);
                             if ui.small_button("▶").on_hover_text("Dinle").clicked() {
@@ -524,6 +591,9 @@ impl eframe::App for App {
                             if ui.small_button("B").clicked() {
                                 to_load.push((Target::Deck(1), p.clone()));
                             }
+                            if ui.small_button("≡").on_hover_text("Mix sırasına ekle").clicked() {
+                                to_load.push((Target::Queue, p.clone()));
+                            }
                             if ui.small_button("+").clicked() {
                                 to_load.push((Target::Clip(false), p.clone()));
                             }
@@ -536,6 +606,7 @@ impl eframe::App for App {
         // ---- Orta alan ----
         if tab == Tab::Dj {
             egui::CentralPanel::default().show(ctx, |ui| {
+              egui::ScrollArea::vertical().show(ui, |ui| {
                 let bpms = [e.decks[0].eff_bpm(), e.decks[1].eff_bpm()];
                 ui.columns(2, |cols| {
                     for (i, ui) in cols.iter_mut().enumerate() {
@@ -558,7 +629,8 @@ impl eframe::App for App {
                     ui.add(Slider::new(&mut e.fx_fb, 0.0..=0.9).text("tekrar"));
                     ui.add(Slider::new(&mut e.fx_time, 0.05..=1.0).text("süre"));
                 });
-                ui.label(RichText::new("Kısayollar: 1 / 2 = Deck A / B çal-durdur · ← → = crossfader · Q W E R A S D F = padler").small().weak());
+                ui.label(RichText::new("Kısayollar: 1 / 2 = Deck A / B çal-durdur · ← → = crossfader · Q W E R A S D F = padler · Z X C V B N M = döngü efektleri").small().weak());
+              });
             });
         } else {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -653,6 +725,7 @@ fn main() -> eframe::Result<()> {
             g.pads[i].s = Some(s.clone());
         }
         g.preset(0);
+        g.set_loops(&lib.fx);
     }
     let (tx, rx) = mpsc::channel::<Loaded>();
     {
@@ -670,7 +743,7 @@ fn main() -> eframe::Result<()> {
     let icon = load_icon();
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1400.0, 820.0])
+            .with_inner_size([1440.0, 940.0])
             .with_min_inner_size([1100.0, 650.0])
             .with_title("Haes")
             .with_app_id("haes")

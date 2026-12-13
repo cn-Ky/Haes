@@ -1,5 +1,6 @@
 use cpal::traits::*;
 use std::{
+    collections::VecDeque,
     f32::consts::{FRAC_PI_2, TAU},
     fs::File,
     path::{Path, PathBuf},
@@ -23,6 +24,8 @@ pub struct Sample {
     pub peaks: Vec<f32>,
     pub bpm: f32,
     pub grid: f64,
+    /// Sondaki sessizlik hariç son kare
+    pub end: usize,
 }
 
 impl Sample {
@@ -30,7 +33,8 @@ impl Sample {
         const N: usize = 2048;
         let per = ((data.len() / 2) / N).max(1);
         let peaks = data.chunks(per * 2).map(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs()))).collect();
-        Self { name: name.to_string(), data: Arc::new(data), rate, peaks, bpm: 0.0, grid: 0.0 }
+        let end = data.iter().rposition(|v| v.abs() > 0.02).map(|i| i / 2 + 1).unwrap_or(data.len() / 2);
+        Self { end, name: name.to_string(), data: Arc::new(data), rate, peaks, bpm: 0.0, grid: 0.0 }
     }
     pub fn frames(&self) -> usize {
         self.data.len() / 2
@@ -167,6 +171,7 @@ pub fn is_audio(p: &Path) -> bool {
 
 pub struct Lib {
     pub drums: Vec<Sample>,
+    pub fx: Vec<Sample>,
 }
 
 struct Rng(u32);
@@ -252,7 +257,55 @@ pub fn build_lib() -> Lib {
         })
     };
     let stab = chord("Stab", 220.0, 0.6);
-    Lib { drums: vec![kick, snare, clap, hat, ohat, b808, perc, stab] }
+    Lib { drums: vec![kick, snare, clap, hat, ohat, b808, perc, stab], fx: build_fx() }
+}
+
+/// Faz biriktiren osilatör: freq(t) ve genlik(t) ile ses üretir.
+fn tone(name: &str, len: f32, freq: impl Fn(f32) -> f32, amp: impl Fn(f32) -> f32) -> Sample {
+    let mut ph = 0.0f32;
+    mk(name, len, move |t| {
+        ph = (ph + freq(t) / SR as f32).fract();
+        (TAU * ph).sin() * amp(t)
+    })
+}
+
+/// Süzülmüş gürültü: cut(t) 0..1 alçak geçiren katsayısı.
+fn noise(name: &str, len: f32, seed: u32, cut: impl Fn(f32) -> f32, amp: impl Fn(f32) -> f32) -> Sample {
+    let (mut r, mut y) = (Rng(seed), 0.0f32);
+    mk(name, len, move |t| {
+        y += cut(t) * (r.n() - y);
+        y * amp(t)
+    })
+}
+
+fn build_fx() -> Vec<Sample> {
+    let dec = |k: f32| move |t: f32| (-t * k).exp() * 0.7;
+    let mut horn = [0.0f32; 3];
+    let mut r = Rng(5);
+    vec![
+        noise("Riser", 2.0, 11, |t| 0.01 + 0.2 * t * t, |t| t * 0.45),
+        noise("Sweep Down", 1.8, 13, |t| 0.5 * (-t * 2.5).exp() + 0.01, dec(1.2)),
+        tone("Siren", 1.6, |t| 800.0 + 350.0 * (TAU * 2.0 * t).sin(), |_| 0.35),
+        mk("Air Horn", 0.8, move |t| {
+            let mut x = 0.0;
+            for (p, f) in horn.iter_mut().zip([415.0, 523.0, 622.0]) {
+                *p = (*p + f / SR as f32).fract();
+                x += *p * 2.0 - 1.0;
+            }
+            (x * 0.6).tanh() * (t * 80.0).min(1.0) * 0.5
+        }),
+        tone("Laser", 0.35, |t| 120.0 + 2400.0 * (-t * 14.0).exp(), dec(7.0)),
+        tone("Impact", 1.4, |t| 30.0 + 90.0 * (-t * 8.0).exp(), |t| (-t * 2.5).exp()),
+        tone("Sub Drop", 1.8, |t| 30.0 + 140.0 * (-t * 2.0).exp(), dec(1.3)),
+        tone("Tom", 0.4, |t| 110.0 + 70.0 * (-t * 20.0).exp(), dec(9.0)),
+        tone("Rim", 0.06, |_| 1700.0, dec(70.0)),
+        mk("Cowbell", 0.3, |t| (((TAU * 587.0 * t).sin().signum() + (TAU * 845.0 * t).sin().signum()) * 0.22) * (-t * 14.0).exp()),
+        noise("Shaker", 0.12, 17, |_| 0.8, |t| (t * 60.0).min(1.0) * (-t * 35.0).exp() * 0.6),
+        mk("Vinyl", 2.0, move |_| {
+            let x = r.n();
+            if x.abs() > 0.9994 { x * 0.5 } else { x * 0.012 }
+        }),
+    ]
 }
 
 fn chord(name: &str, f: f32, len: f32) -> Sample {
@@ -298,10 +351,19 @@ pub fn parse_pat(s: &str) -> [bool; 16] {
 }
 
 /// Sıra: kick, snare, clap, hat, open hat, 808, perc, stab
-pub const PRESETS: [(&str, [&str; 8]); 3] = [
-    ("House", ["x...x...x...x...", "................", "....x.......x...", "x.x.x.x.x.x.x.x.", "..x...x...x...x.", "................", "...x..x....x..x.", "..x.....x.....x."]),
-    ("Trap", ["x.....x...x.....", "................", "........x.......", "xxxxxxxxxxxxxxxx", ".............x..", "x.....x...x.....", "...........x....", "................"]),
-    ("Boom Bap", ["x..x......x.....", "....x.......x...", "................", "x.x.x.x.x.x.x.x.", "..............x.", "x..x......x.....", "......x.........", "................"]),
+pub const PRESETS: [(&str, f32, [&str; 8]); 12] = [
+    ("House", 124.0, ["x...x...x...x...", "................", "....x.......x...", "x.x.x.x.x.x.x.x.", "..x...x...x...x.", "................", "...x..x....x..x.", "..x.....x.....x."]),
+    ("Trap", 140.0, ["x.....x...x.....", "................", "........x.......", "xxxxxxxxxxxxxxxx", ".............x..", "x.....x...x.....", "...........x....", "................"]),
+    ("Boom Bap", 92.0, ["x..x......x.....", "....x.......x...", "................", "x.x.x.x.x.x.x.x.", "..............x.", "x..x......x.....", "......x.........", "................"]),
+    ("Techno", 130.0, ["x...x...x...x...", "................", "....x.......x...", "..x...x...x...x.", "......x.......x.", "................", "..x..x....x..x..", "................"]),
+    ("Deep House", 120.0, ["x...x...x...x...", "................", "....x.......x...", "..x...x...x...xx", "..x...x...x...x.", "................", "................", "x.....x....x...."]),
+    ("Drill", 142.0, ["x......x..x.....", "........x.......", "................", "x..x..x.x..x..x.", "................", "x......x..x...x.", "................", "................"]),
+    ("DnB", 174.0, ["x.........x.....", "....x.......x...", "................", "x.x.x.x.x.x.x.x.", "................", "x.........x.....", "................", "................"]),
+    ("Reggaeton", 95.0, ["x...x...x...x...", "...x..x....x..x.", "................", "x.x.x.x.x.x.x.x.", "................", "x...x...x...x...", "................", "................"]),
+    ("Lo-Fi", 80.0, ["x......x.x......", "................", "....x.......x...", "x.x.x.x.x.x.x.x.", "...............x", "................", "................", "x.......x......."]),
+    ("Afrobeat", 105.0, ["x.....x...x.....", "................", "....x.......x...", "xxxxxxxxxxxxxxxx", "................", "................", "x..x..x...x.x...", "................"]),
+    ("Synthwave", 110.0, ["x...x...x...x...", "....x.......x...", "................", "x.x.x.x.x.x.x.x.", "................", "x.x.x.x.x.x.x.x.", "................", "x..x............"]),
+    ("Dubstep", 140.0, ["x.........x.....", "........x.......", "........x.......", "x.x.x.x.x.x.x.x.", "................", "x.....x...x..x..", "................", "................"]),
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -343,9 +405,9 @@ fn render_track(name: &str, bpm: f32, bars: usize, pat: &[&str; 8], bass_pat: &s
 /// DJ deck'leri için 3 hazır demo parça (16 ölçü).
 pub fn build_demos(drums: &[Sample]) -> Vec<Sample> {
     vec![
-        render_track("Demo House 124", 124.0, 16, &PRESETS[0].1, "x.xx.xx.x.xx.xx.", "..x.....x.....x.", &[55.0, 43.65, 65.41, 49.0], drums),
-        render_track("Demo Trap 140", 140.0, 16, &PRESETS[1].1, "x.....x...x.....", "........x.......", &[41.2, 41.2, 49.0, 36.71], drums),
-        render_track("Demo Boom Bap 92", 92.0, 16, &PRESETS[2].1, "x..x......x.....", "x.......x.......", &[55.0, 49.0, 43.65, 41.2], drums),
+        render_track("Demo House 124", 124.0, 16, &PRESETS[0].2, "x.xx.xx.x.xx.xx.", "..x.....x.....x.", &[55.0, 43.65, 65.41, 49.0], drums),
+        render_track("Demo Trap 140", 140.0, 16, &PRESETS[1].2, "x.....x...x.....", "........x.......", &[41.2, 41.2, 49.0, 36.71], drums),
+        render_track("Demo Boom Bap 92", 92.0, 16, &PRESETS[2].2, "x..x......x.....", "x.......x.......", &[55.0, 49.0, 43.65, 41.2], drums),
     ]
 }
 
@@ -498,7 +560,31 @@ impl Deck {
     }
 }
 
+/// Deck temposuna kilitli, döngüde çalan ses efekti.
+pub struct LoopFx {
+    pub s: Sample,
+    pub on: bool,
+    pub beats: f64,
+    pub vol: f32,
+    last: Option<i64>,
+}
+
+/// Süren otomatik geçiş: hedef deck ve ilerleme (0..1).
+pub struct Transition {
+    pub to: usize,
+    pub p: f64,
+    frames: f64,
+}
+
 pub struct Engine {
+    pub loops: Vec<LoopFx>,
+    pub queue: VecDeque<Sample>,
+    pub automix: bool,
+    pub mix_beats: f64,
+    pub mix_now: bool,
+    pub trans: Option<Transition>,
+    fx_clock: f64,
+    last_beat: i64,
     pub clips: Vec<Clip>,
     pub pads: Vec<Pad>,
     pub steps: Vec<[bool; 16]>,
@@ -526,6 +612,14 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
+            loops: vec![],
+            queue: VecDeque::new(),
+            automix: false,
+            mix_beats: 16.0,
+            mix_now: false,
+            trans: None,
+            fx_clock: 0.0,
+            last_beat: 0,
             clips: vec![],
             pads: (0..8).map(|_| Pad { s: None, vol: 1.0 }).collect(),
             steps: vec![[false; 16]; 8],
@@ -567,10 +661,10 @@ impl Engine {
     /// Hazır ritim desenini yükler; geçersiz indeks = temizle.
     pub fn preset(&mut self, i: usize) {
         for p in 0..8 {
-            self.steps[p] = if i < PRESETS.len() { parse_pat(PRESETS[i].1[p]) } else { [false; 16] };
+            self.steps[p] = if i < PRESETS.len() { parse_pat(PRESETS[i].2[p]) } else { [false; 16] };
         }
-        if i < PRESETS.len() && self.bpm == 120.0 {
-            self.bpm = [124.0, 140.0, 92.0][i];
+        if i < PRESETS.len() {
+            self.bpm = PRESETS[i].1;
         }
     }
     pub fn stop(&mut self) {
@@ -584,6 +678,110 @@ impl Engine {
     }
     pub fn cur_step(&self) -> i64 {
         if self.playing { self.last_step.rem_euclid(16) } else { -1 }
+    }
+
+    pub fn set_loops(&mut self, fx: &[Sample]) {
+        let beats = |n: &str| match n { "Laser" | "Rim" | "Shaker" | "Cowbell" | "Tom" => 1.0, "Air Horn" => 2.0, "Riser" | "Siren" | "Vinyl" | "Sweep Down" => 4.0, _ => 8.0 };
+        self.loops = fx.iter().map(|s| LoopFx { beats: beats(&s.name), s: s.clone(), on: false, vol: 0.7, last: None }).collect();
+    }
+
+    /// Çalan (crossfader'da baskın) deck.
+    fn lead(&self) -> Option<usize> {
+        let first = if self.xfade <= 0.5 { 0 } else { 1 };
+        [first, 1 - first].into_iter().find(|&i| self.decks[i].playing && self.decks[i].s.is_some())
+    }
+
+    fn tick_fx(&mut self) {
+        // Saat: çalan deck'in beat grid'i; deck yoksa stüdyo BPM'i
+        self.fx_clock = match self.lead() {
+            Some(i) => {
+                let d = &self.decks[i];
+                (d.pos - d.grid * d.s.as_ref().map_or(0.0, |s| s.rate as f64)) / d.beat_frames()
+            }
+            None => self.fx_clock + self.bpm as f64 / 60.0 / self.out_rate,
+        };
+        for k in 0..self.loops.len() {
+            let l = &mut self.loops[k];
+            if !l.on {
+                l.last = None;
+                continue;
+            }
+            let idx = (self.fx_clock / l.beats).floor() as i64;
+            let prev = l.last.replace(idx);
+            // açılınca bir sonraki sınırı bekle
+            if prev.is_some_and(|p| p != idx) {
+                let (s, v) = (l.s.clone(), l.vol);
+                self.push_voice(&s, v);
+            }
+        }
+    }
+
+    fn tick_mix(&mut self) {
+        if let Some(t) = &mut self.trans {
+            let (to, from) = (t.to, 1 - t.to);
+            if !self.decks[to].playing {
+                return;
+            }
+            t.p = (t.p + 1.0 / t.frames).min(1.0);
+            let p = t.p as f32;
+            self.xfade = if to == 1 { p } else { 1.0 - p };
+            // Bas takası: iki kick/bas üst üste binmesin
+            let swap = ((p - 0.4) * 5.0).clamp(0.0, 1.0);
+            self.decks[to].eq[0] = swap;
+            self.decks[from].eq[0] = 1.0 - swap;
+            if p >= 1.0 {
+                self.decks[from].playing = false;
+                self.decks[from].eq[0] = 1.0;
+                self.trans = None;
+            }
+            return;
+        }
+        if !self.automix && !self.mix_now {
+            return;
+        }
+        let Some(a) = self.lead() else { return };
+        let d = &self.decks[a];
+        let Some(s) = &d.s else { return };
+        let beat = ((d.pos - d.grid * s.rate as f64) / d.beat_frames()).floor() as i64;
+        let on_beat = beat != self.last_beat;
+        self.last_beat = beat;
+        let bpm = d.eff_bpm().max(40.0);
+        let left = (s.end as f64 - d.pos) / s.rate as f64 / d.tempo as f64;
+        let dur = self.mix_beats * 60.0 / bpm as f64;
+        let due = self.mix_now || (!d.loop_on && left <= dur + 60.0 / bpm as f64);
+        if !due || !on_beat {
+            return;
+        }
+        let b = 1 - a;
+        if let Some(next) = self.queue.pop_front() {
+            self.decks[b].load(next);
+        }
+        self.mix_now = false;
+        let n = &mut self.decks[b];
+        let Some(ns) = &n.s else { return };
+        // sırada parça yoksa, diğer deck'teki bitmemiş parçayı kullan
+        if n.pos + ns.rate as f64 >= ns.end as f64 {
+            n.pos = n.grid * ns.rate as f64;
+        }
+        // Tempo eşle (yarım / çift BPM dahil)
+        let mut r = bpm / n.bpm.max(1.0);
+        while r > 1.5 { r /= 2.0; }
+        while r < 0.67 { r *= 2.0; }
+        n.tempo = if (0.84..=1.16).contains(&r) { r } else { 1.0 };
+        n.playing = true;
+        n.eq[0] = 0.0;
+        self.xfade = a as f32;
+        let secs = dur.min(left.max(1.0));
+        self.trans = Some(Transition { to: b, p: 0.0, frames: secs * self.out_rate });
+    }
+
+    /// Geçişi iptal et, EQ'yu geri getir.
+    pub fn cancel_mix(&mut self) {
+        if self.trans.take().is_some() {
+            self.decks[0].eq[0] = 1.0;
+            self.decks[1].eq[0] = 1.0;
+        }
+        self.mix_now = false;
     }
 
     pub fn frame_out(&mut self) -> (f32, f32) {
@@ -625,6 +823,9 @@ impl Engine {
             }
             self.pos += bpm / 60.0 / self.out_rate;
         }
+
+        self.tick_mix();
+        self.tick_fx();
 
         // DJ deck'leri + crossfader (eşit güç)
         let or = self.out_rate;
@@ -706,6 +907,27 @@ pub fn start(engine: Arc<Mutex<Engine>>) -> Result<cpal::Stream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automix_moves_to_queued_track_and_fx_loops() {
+        let lib = build_lib();
+        let demos = build_demos(&lib.drums);
+        let mut e = Engine::new();
+        e.set_loops(&lib.fx);
+        e.loops[0].on = true;
+        e.decks[0].load(demos[0].clone());
+        e.decks[0].playing = true;
+        e.decks[0].pos = demos[0].end as f64 - 20.0 * 44100.0;
+        e.xfade = 0.0;
+        e.queue.push_back(demos[1].clone());
+        e.automix = true;
+        for _ in 0..44100 * 22 {
+            e.frame_out();
+        }
+        assert!(e.decks[1].playing && !e.decks[0].playing && e.trans.is_none());
+        assert_eq!(e.xfade, 1.0);
+        assert_eq!(e.decks[1].eq[0], 1.0);
+    }
 
     #[test]
     fn demos_have_detectable_bpm_and_deck_makes_sound() {
